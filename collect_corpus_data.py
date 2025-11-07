@@ -20,8 +20,6 @@ import shutil
 from pathlib import Path
 from typing import List, Dict, Iterator, Tuple, Set
 from urllib.parse import urljoin, urlparse
-from io import BytesIO
-from multiprocessing import Pool, cpu_count
 from functools import partial
 
 try:
@@ -35,14 +33,6 @@ try:
     from bs4 import BeautifulSoup
 except ImportError:
     print("BeautifulSoup4 not installed. Install with: pip install beautifulsoup4")
-    raise
-
-try:
-    import pdfplumber
-except ImportError:
-    pdfplumber = None
-    print("pdfplumber not installed. Install with: pip install pdfplumber")
-    print("pdfplumber is required for proper Tamil Unicode text extraction from PDFs.")
     raise
 
 # OCR support for image-based or corrupted PDFs
@@ -158,103 +148,40 @@ def _clean_text_worker(text: str) -> str:
     return text.strip()
 
 
-def _process_pdf_worker(args):
-    """Worker function for parallel PDF processing"""
-    idx, pdf_url, output_dir_str, use_ocr_flag, poppler_path_val = args
-    from pathlib import Path
-    from io import BytesIO
-    
-    output_dir = Path(output_dir_str)
-    
+def _extract_text_with_ocr_worker(pdf_bytes: bytes, pdf_url: str, poppler_path_val: str | None) -> List[str]:
+    """Extract text from PDF bytes using OCR (pytesseract)"""
+    text_content: List[str] = []
+
+    if not OCR_AVAILABLE:
+        return text_content
+
     try:
-        # Check if file already exists BEFORE processing (resume mode)
-        filename = Path(urlparse(pdf_url).path).name.replace('.pdf', '.txt')
-        output_file = output_dir / filename
-        
-        if output_file.exists() and output_file.stat().st_size >= 100:
-            return (idx, pdf_url, (True, f"Skipped (already exists, {output_file.stat().st_size} bytes)"))
-        
-        pdf_start = time.time()
-        
-        # Download PDF
-        pdf_response = requests.get(pdf_url, timeout=60)
-        pdf_response.raise_for_status()
-        
-        # Extract text from PDF using pdfplumber
-        pdf_file = BytesIO(pdf_response.content)
-        text_content = []
-        
-        # Try pdfplumber first
-        with pdfplumber.open(pdf_file) as pdf:
-            for page_num, page in enumerate(pdf.pages, 1):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp_file:
+            tmp_file.write(pdf_bytes)
+            tmp_path = tmp_file.name
+
+        try:
+            pages = convert_from_path(tmp_path, dpi=300, poppler_path=poppler_path_val)
+            for page_num, page in enumerate(pages, 1):
                 try:
-                    text = None
-                    text = page.extract_text()
-                    
-                    if not text or not text.strip() or not _is_valid_tamil_text_worker(text):
-                        try:
-                            layout_text = page.extract_text(layout=True)
-                            if layout_text and layout_text.strip() and _is_valid_tamil_text_worker(layout_text):
-                                text = layout_text
-                        except Exception:
-                            pass
-                    
-                    if not text or not text.strip() or not _is_valid_tamil_text_worker(text):
-                        try:
-                            words = page.extract_words()
-                            if words:
-                                word_text = ' '.join([w.get('text', '') for w in words if w.get('text')])
-                                if word_text and _is_valid_tamil_text_worker(word_text):
-                                    text = word_text
-                        except Exception:
-                            pass
-                    
+                    text = pytesseract.image_to_string(page, lang='tam')
                     if text and text.strip():
                         text = _clean_text_worker(text)
                         if text and _is_valid_tamil_text_worker(text):
                             text_content.append(text)
                 except Exception:
-                    pass
-        
-        # If pdfplumber extraction failed, try OCR
-        if not text_content and use_ocr_flag and OCR_AVAILABLE:
+                    logger.warning(f"OCR error on page {page_num} of {pdf_url}")
+        finally:
             try:
-                import tempfile
-                with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp_file:
-                    tmp_file.write(pdf_response.content)
-                    tmp_path = tmp_file.name
-                
-                try:
-                    pages = convert_from_path(tmp_path, dpi=300, poppler_path=poppler_path_val)
-                    for page in pages:
-                        try:
-                            text = pytesseract.image_to_string(page, lang='tam')
-                            if text and text.strip():
-                                text = _clean_text_worker(text)
-                                if text and _is_valid_tamil_text_worker(text):
-                                    text_content.append(text)
-                        except Exception:
-                            pass
-                finally:
-                    try:
-                        os.unlink(tmp_path)
-                    except Exception:
-                        pass
+                os.unlink(tmp_path)
             except Exception:
                 pass
-        
-        if text_content:
-            # output_file already defined at the start of function
-            with open(output_file, 'w', encoding='utf-8') as f:
-                f.write('\n\n'.join(text_content))
-            
-            pdf_time = time.time() - pdf_start
-            return (idx, pdf_url, (True, f"Extracted {len(text_content)} pages in {pdf_time:.2f}s"))
-        else:
-            return (idx, pdf_url, (False, "No text extracted from PDF"))
-            
     except Exception as e:
-        return (idx, pdf_url, (False, f"Error processing: {e}"))
+        logger.warning(f"OCR extraction failed for {pdf_url}: {e}")
+
+    return text_content
 
 
 class CorpusCollector:
@@ -267,8 +194,10 @@ class CorpusCollector:
         self.wikimedia_base = "https://dumps.wikimedia.org/tawiki/latest/"
         self.use_ocr = use_ocr and OCR_AVAILABLE
         self.resume = resume  # Enable resume from previous run
-        # Determine number of workers (use CPU count if not specified)
-        self.max_workers = max_workers if max_workers else cpu_count()
+        # Force single-worker execution
+        if max_workers and max_workers != 1:
+            logger.warning("Overriding max_workers to 1 (single-threaded mode)")
+        self.max_workers = 1
         
         # WikiExtractor path
         if wikiextractor_path:
@@ -486,40 +415,7 @@ class CorpusCollector:
         """Extract text from PDF using OCR (fallback method)"""
         if not self.use_ocr:
             return []
-        
-        text_content = []
-        try:
-            # Save PDF temporarily for pdf2image
-            import tempfile
-            with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp_file:
-                tmp_file.write(pdf_content)
-                tmp_path = tmp_file.name
-            
-            try:
-                # Convert PDF pages to images
-                pages = convert_from_path(tmp_path, dpi=300, poppler_path=poppler_path)
-                
-                for page_num, page in enumerate(pages, 1):
-                    try:
-                        # Perform OCR with Tamil language
-                        text = pytesseract.image_to_string(page, lang='tam')
-                        if text and text.strip():
-                            text = self._clean_text(text)
-                            if text and self._is_valid_tamil_text(text):
-                                text_content.append(text)
-                    except Exception as e:
-                        logger.warning(f"OCR error on page {page_num} of {pdf_url}: {e}")
-            finally:
-                # Clean up temporary file
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-                    
-        except Exception as e:
-            logger.warning(f"OCR extraction failed for {pdf_url}: {e}")
-        
-        return text_content
+        return _extract_text_with_ocr_worker(pdf_content, pdf_url, poppler_path)
     
     def _process_single_pdf(self, pdf_url: str, output_dir: Path) -> Tuple[bool, str]:
         """Process a single PDF file - returns (success, message)"""
@@ -530,55 +426,10 @@ class CorpusCollector:
             pdf_response = requests.get(pdf_url, timeout=60)
             pdf_response.raise_for_status()
             
-            # Extract text from PDF using pdfplumber
-            pdf_file = BytesIO(pdf_response.content)
-            text_content = []
-            
-            # Try pdfplumber first
-            with pdfplumber.open(pdf_file) as pdf:
-                for page_num, page in enumerate(pdf.pages, 1):
-                    try:
-                        # Try multiple extraction methods
-                        text = None
-                        
-                        # Method 1: Standard text extraction
-                        text = page.extract_text()
-                        
-                        # Method 2: If standard extraction fails or looks corrupted, try layout extraction
-                        if not text or not text.strip() or not self._is_valid_tamil_text(text):
-                            try:
-                                layout_text = page.extract_text(layout=True)
-                                if layout_text and layout_text.strip():
-                                    if self._is_valid_tamil_text(layout_text):
-                                        text = layout_text
-                            except Exception:
-                                pass
-                        
-                        # Method 3: Try extracting words and joining
-                        if not text or not text.strip() or not self._is_valid_tamil_text(text):
-                            try:
-                                words = page.extract_words()
-                                if words:
-                                    word_text = ' '.join([w.get('text', '') for w in words if w.get('text')])
-                                    if word_text and self._is_valid_tamil_text(word_text):
-                                        text = word_text
-                            except Exception:
-                                pass
-                        
-                        if text and text.strip():
-                            text = self._clean_text(text)
-                            if text and self._is_valid_tamil_text(text):
-                                text_content.append(text)
-                    except Exception as e:
-                        logger.warning(f"Error extracting text from page {page_num}: {e}")
-            
-            # If pdfplumber extraction failed or produced no valid text, try OCR
-            if not text_content and self.use_ocr:
-                logger.info(f"  Trying OCR for {pdf_url}...")
-                ocr_text = self._extract_text_with_ocr(pdf_response.content, pdf_url)
-                if ocr_text:
-                    text_content = ocr_text
-                    logger.info(f"  OCR extracted {len(ocr_text)} pages")
+            logger.info(f"  Using OCR for {pdf_url}...")
+            text_content = self._extract_text_with_ocr(pdf_response.content, pdf_url)
+            if text_content:
+                logger.info(f"  OCR extracted {len(text_content)} pages")
             
             if text_content:
                 # Save extracted text
@@ -637,25 +488,7 @@ class CorpusCollector:
                     pdf_response = requests.get(url, timeout=60)
                     pdf_response.raise_for_status()
                     
-                    pdf_file = BytesIO(pdf_response.content)
-                    text_content = []
-                    
-                    with pdfplumber.open(pdf_file) as pdf:
-                        for page in pdf.pages:
-                            try:
-                                text = page.extract_text()
-                                if text and text.strip():
-                                    text = self._clean_text(text)
-                                    if text and self._is_valid_tamil_text(text):
-                                        text_content.append(text)
-                            except Exception:
-                                pass
-                    
-                    # Try OCR if needed
-                    if not text_content and self.use_ocr:
-                        ocr_text = self._extract_text_with_ocr(pdf_response.content, url)
-                        if ocr_text:
-                            text_content = ocr_text
+                    text_content = self._extract_text_with_ocr(pdf_response.content, url)
                     
                     if text_content:
                         with open(output_file, 'w', encoding='utf-8') as f:
@@ -668,40 +501,8 @@ class CorpusCollector:
                         failed += 1
                         
                 elif url.endswith('.html') or 'html' in url.lower():
-                    # Process as HTML
-                    filename = Path(urlparse(url).path).name.replace('.html', '.txt')
-                    if not filename.endswith('.txt'):
-                        filename = filename + '.txt'
-                    output_file = custom_output_dir / filename
-                    
-                    if self._is_processed(url, output_file):
-                        logger.info(f"[SKIP] Already processed: {url}")
-                        successful += 1
-                        continue
-                    
-                    html_response = requests.get(url, timeout=60)
-                    html_response.raise_for_status()
-                    html_response.encoding = 'utf-8'
-                    
-                    html_soup = BeautifulSoup(html_response.text, 'html.parser')
-                    for script in html_soup(["script", "style"]):
-                        script.decompose()
-                    
-                    text = html_soup.get_text(separator='\n', strip=True)
-                    if text and text.strip():
-                        text = self._clean_text(text)
-                        if text and self._is_valid_tamil_text(text):
-                            with open(output_file, 'w', encoding='utf-8') as f:
-                                f.write(text)
-                            self._mark_as_processed(url, output_file, {'source': 'custom_html'})
-                            logger.info(f"[OK] Processed: {url}")
-                            successful += 1
-                        else:
-                            logger.warning(f"[FAIL] Invalid text: {url}")
-                            failed += 1
-                    else:
-                        logger.warning(f"[FAIL] No text extracted: {url}")
-                        failed += 1
+                    logger.info(f"[SKIP] HTML processing disabled (OCR-only pipeline): {url}")
+                    failed += 1
                 else:
                     logger.warning(f"[FAIL] Unsupported file type: {url}")
                     failed += 1
@@ -792,113 +593,22 @@ class CorpusCollector:
                     if full_url not in pdf_links:
                         pdf_links.append(full_url)
             
-            logger.info(f"Found {len(html_links)} Unicode HTML files (preferred)")
+            if html_links:
+                logger.info(f"Found {len(html_links)} Unicode HTML files, but skipping per OCR-only pipeline requirement")
+                html_links = []
+            else:
+                logger.info("No Unicode HTML files detected")
             logger.info(f"Found {len(pdf_links)} PDF files")
             
             # Create output directory for Project Madurai
             pm_output_dir = self.output_dir / "project_madurai"
             pm_output_dir.mkdir(exist_ok=True)
             
-            # First, process Unicode HTML files (better encoding than PDFs)
-            successful_html = 0
-            failed_html = 0
-            
-            if html_links:
-                # Optimized: Pre-check existing files
-                logger.info(f"\nChecking {len(html_links)} HTML files for already processed ones...")
-                check_start = time.time()
-                
-                # Get all existing .txt files in output directory (one-time scan)
-                existing_html_files = {}
-                if pm_output_dir.exists():
-                    for txt_file in pm_output_dir.glob('*.txt'):
-                        if txt_file.stat().st_size >= 100:
-                            existing_html_files[txt_file.name] = txt_file
-                
-                # Filter HTML links
-                html_links_to_process = []
-                skipped_html_count = 0
-                
-                for html_url in html_links:
-                    filename = Path(urlparse(html_url).path).name.replace('.html', '.txt')
-                    
-                    # Fast check: tracking first
-                    if html_url in self.processed_files:
-                        skipped_html_count += 1
-                        continue
-                    
-                    # Fast check: file existence
-                    if filename in existing_html_files:
-                        output_file = existing_html_files[filename]
-                        self._mark_as_processed(html_url, output_file, {'source': 'project_madurai_html'})
-                        skipped_html_count += 1
-                        continue
-                    
-                    html_links_to_process.append(html_url)
-                
-                check_time = time.time() - check_start
-                if skipped_html_count > 0:
-                    logger.info(f"Skipped {skipped_html_count} already processed HTML files (checked in {check_time:.2f}s)")
-                
-                if html_links_to_process:
-                    logger.info(f"\nProcessing {len(html_links_to_process)} Unicode HTML files...")
-                    for idx, html_url in enumerate(html_links_to_process, 1):
-                        try:
-                            logger.info(f"[HTML {idx}/{len(html_links_to_process)}] Processing: {html_url}")
-                            html_start = time.time()
-                            
-                            # Download HTML
-                            html_response = requests.get(html_url, timeout=60)
-                            html_response.raise_for_status()
-                            html_response.encoding = 'utf-8'  # Ensure UTF-8 encoding
-                            
-                            # Parse HTML and extract text
-                            html_soup = BeautifulSoup(html_response.text, 'html.parser')
-                            
-                            # Remove script and style elements
-                            for script in html_soup(["script", "style"]):
-                                script.decompose()
-                            
-                            # Extract text
-                            text = html_soup.get_text(separator='\n', strip=True)
-                            
-                            if text and text.strip():
-                                text = self._clean_text(text)
-                                if text and self._is_valid_tamil_text(text):
-                                    # Save extracted text
-                                    filename = Path(urlparse(html_url).path).name.replace('.html', '.txt')
-                                    output_file = pm_output_dir / filename
-                                    
-                                    with open(output_file, 'w', encoding='utf-8') as f:
-                                        f.write(text)
-                                    
-                                    # Mark as processed
-                                    self._mark_as_processed(html_url, output_file, {'source': 'project_madurai_html'})
-                                    
-                                    html_time = time.time() - html_start
-                                    logger.info(f"  [OK] Extracted text in {html_time:.2f}s")
-                                    logger.info(f"  [OK] Saved to: {output_file}")
-                                    successful_html += 1
-                                else:
-                                    logger.warning(f"  [FAIL] Extracted text appears corrupted")
-                                    failed_html += 1
-                            else:
-                                logger.warning(f"  [FAIL] No text extracted from HTML")
-                                failed_html += 1
-                                
-                        except Exception as e:
-                            logger.error(f"  [FAIL] Error processing {html_url}: {e}")
-                            failed_html += 1
-                else:
-                    logger.info("All HTML files have already been processed")
-                
-                # Batch save tracking updates
-                if skipped_html_count > 0 or successful_html > 0:
-                    self._save_tracking_batch()
-                
-                logger.info(f"\nHTML processing completed: {successful_html} successful, {failed_html} failed")
-            
-            # Download and extract text from PDFs (as fallback or for PDFs without HTML versions)
+            if not self.use_ocr:
+                logger.warning("OCR is currently disabled; enabling OCR to process Project Madurai PDFs with Tesseract")
+                self.use_ocr = True
+
+            # Download and extract text from PDFs using OCR
             successful = 0
             failed = 0
             
@@ -946,39 +656,23 @@ class CorpusCollector:
                     logger.info(f"All {len(pdf_links)} PDF files need processing (checked in {check_time:.2f}s)")
                 
                 if pdf_links_to_process:
-                    logger.info(f"\nProcessing {len(pdf_links_to_process)} PDF files in parallel using {self.max_workers} worker(s)...")
-                    
-                    # Process PDFs in parallel
-                    # Create tasks with all necessary data
-                    pdf_tasks = [
-                        (idx, url, str(pm_output_dir), self.use_ocr, poppler_path)
-                        for idx, url in enumerate(pdf_links_to_process, 1)
-                    ]
-                    
-                    with Pool(processes=self.max_workers) as pool:
-                        # Process in parallel
-                        results = pool.map(_process_pdf_worker, pdf_tasks)
-                        
-                        # Process results and mark as processed (batch update)
-                        for idx, pdf_url, (success, message) in results:
-                            if success:
-                                filename = Path(urlparse(pdf_url).path).name.replace('.pdf', '.txt')
-                                output_file = pm_output_dir / filename
-                                # Mark as processed if file was successfully created
-                                if output_file.exists() and output_file.stat().st_size >= 100:
-                                    self._mark_as_processed(pdf_url, output_file, {'source': 'project_madurai_pdf'})
-                                
-                                logger.info(f"[{idx}/{len(pdf_links_to_process)}] [OK] {pdf_url}")
-                                logger.info(f"  {message}")
-                                successful += 1
-                            else:
-                                logger.warning(f"[{idx}/{len(pdf_links_to_process)}] [FAIL] {pdf_url}")
-                                logger.warning(f"  {message}")
-                                failed += 1
-                        
-                        # Batch save all tracking updates at once
-                        if successful > 0:
-                            self._save_tracking_batch()
+                    logger.info(f"\nProcessing {len(pdf_links_to_process)} PDF files sequentially (single-threaded)...")
+                    for idx, pdf_url in enumerate(pdf_links_to_process, 1):
+                        success, message = self._process_single_pdf(pdf_url, pm_output_dir)
+                        if success:
+                            filename = Path(urlparse(pdf_url).path).name.replace('.pdf', '.txt')
+                            output_file = pm_output_dir / filename
+                            if output_file.exists() and output_file.stat().st_size >= 100:
+                                self._mark_as_processed(pdf_url, output_file, {'source': 'project_madurai_pdf'})
+                            logger.info(f"[{idx}/{len(pdf_links_to_process)}] [OK] {pdf_url}")
+                            logger.info(f"  {message}")
+                            successful += 1
+                        else:
+                            logger.warning(f"[{idx}/{len(pdf_links_to_process)}] [FAIL] {pdf_url}")
+                            logger.warning(f"  {message}")
+                            failed += 1
+                    if successful > 0:
+                        self._save_tracking_batch()
                 else:
                     logger.info("All PDF files have already been processed")
             

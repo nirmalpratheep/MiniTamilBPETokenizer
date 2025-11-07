@@ -15,4 +15,5 @@ dependencies = [
     "pytesseract>=0.3.13",
     "pillow>=12.0.0",
     "pdf2image>=1.17.0",
+    "gradio>=3.36.1",
 ]
