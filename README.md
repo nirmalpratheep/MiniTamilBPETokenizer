@@ -1,13 +1,58 @@
 # Tamil Language BPE Tokenizer
 
-A BPE (Byte Pair Encoding) tokenizer for Tamil language, with corpus data collection from multiple sources.
+A Tamil-focused minBPE tokenizer, its Jupyter training workflow, a Gradio demo, and supporting corpus collector scripts.
+
+![Tokenizer Demo](SamplePage.png)
+
+## Table of Contents
+
+- [Tokenizer Training Notebook](#tokenizer-training-notebook)
+- [Gradio Web Demo (`app.py`)](#gradio-web-demo-apppy)
+- [Corpus Data Collection](#corpus-data-collection)
+- [Sample Interface](#sample-interface)
+
+## Tokenizer Training Notebook
+
+The notebook `TamilBPETokenizer.ipynb` provides a step-by-step pipeline:
+
+1. Load and normalize the collected corpus (`corpus_data/`).
+2. Inspect character statistics to confirm coverage.
+3. Train a minBPE-style tokenizer (vocab size 5,000) with merges saved to `bpe_tokenizer_minbpe.json`.
+4. Display merge examples, encode/decode round-trips, and compute **compression**.
+5. Reload the saved tokenizer to verify persistence and repeat the tests.
+
+**Compression interpretation:** the notebook reports `characters / tokens`. A ratio of `3.1`, for example, means each token represents ~3 Tamil characters on average. Higher values indicate better compaction.
+
+Outputs:
+- `bpe_tokenizer_minbpe.json` – tokenizer model (vocab, merges, id mapping)
+- `bpe_tokenizer_minbpe_token_mapping.txt` – human-readable token ↔ id table
+
+## Gradio Web Demo (`app.py`)
+
+`app.py` exposes the trained tokenizer through a simple Gradio interface similar to [tiktokenizer.f2api.com](https://tiktokenizer.f2api.com/):
+
+- Paste Tamil text → get tokens, token IDs, reconstructed text, and characters-per-token compression.
+- Select an example from the dropdown and click **“🔄 Load Example”** to populate the input box.
+- Click **“🔍 Tokenize”** (or press Enter) to refresh the outputs.
+
+Launch locally:
+
+```bash
+python app.py
+```
+
+Deploy on Hugging Face Spaces by pushing `app.py` and `bpe_tokenizer_minbpe.json`; the Space automatically serves the Blocks UI.
+
+## Sample Interface
+
+![Tokenizer Demo](SamplePage.png)
 
 ## Corpus Data Collection
 
 The `collect_corpus_data.py` script collects Tamil text data from multiple sources:
 
-1. **Project Madurai**: Downloads and extracts text from PDF files containing classical Tamil literature
-2. **Tamil Wikipedia**: Processes Wikipedia XML dumps to extract article text
+1. **Project Madurai**: Downloads PDFs and extracts text via pytesseract OCR (single-threaded, resume-aware)
+2. **Tamil Wikipedia**: Processes XML dumps via WikiExtractor
 3. **Hugging Face Datasets**: 
    - OSCAR-2201 (Tamil language subset)
    - PAARI-Tamil-TTS dataset
@@ -63,20 +108,12 @@ huggingface-cli login
 
 > **Note:** The `.env` file is automatically ignored by git (see `.gitignore`) to keep your token secure.
 
-### Usage
-
-Run the corpus collection script (Project Madurai PDFs are processed with Tesseract OCR only; the script skips HTML pages automatically):
-
-```bash
-python collect_corpus_data.py
-```
-
-The script will:
-- Create a `corpus_data` directory with organized subdirectories
-- Download and OCR PDFs from Project Madurai (single-threaded, resume-aware)
-- Process Wikipedia dumps (requires WikiExtractor)
-- Download and process Hugging Face datasets
-- Log all operations with timing information to `corpus_collection.log`
+- The script will:
+  - Create a `corpus_data` directory with organized subdirectories
+  - Download and OCR PDFs from Project Madurai (single-threaded, resume-aware)
+  - Process Wikipedia dumps (requires WikiExtractor)
+  - Download and process Hugging Face datasets
+  - Log all operations with timing information to `corpus_collection.log`
 
 ### Output Structure
 
