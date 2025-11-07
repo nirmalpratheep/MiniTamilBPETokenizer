@@ -2,18 +2,19 @@
 
 A Tamil-focused minBPE tokenizer, its Jupyter training workflow, a Gradio demo, and supporting corpus collector scripts.
 
-![Tokenizer Demo](SamplePage.png)
+![Tokenizer Demo](assets/SamplePage.png)
 
 ## Table of Contents
 
 - [Tokenizer Training Notebook](#tokenizer-training-notebook)
-- [Gradio Web Demo (`app.py`)](#gradio-web-demo-apppy)
+- [Gradio Web Demo (`scripts/app.py`)](#gradio-web-demo-scriptsapppy)
+- [Hugging Face Space Template](#hugging-face-space-template)
 - [Corpus Data Collection](#corpus-data-collection)
 - [Sample Interface](#sample-interface)
 
 ## Tokenizer Training Notebook
 
-The notebook `TamilBPETokenizer.ipynb` provides a step-by-step pipeline:
+The notebook `notebooks/TamilBPETokenizer.ipynb` provides a step-by-step pipeline:
 
 1. Load and normalize the collected corpus (`corpus_data/`).
 2. Inspect character statistics to confirm coverage.
@@ -23,13 +24,13 @@ The notebook `TamilBPETokenizer.ipynb` provides a step-by-step pipeline:
 
 **Compression interpretation:** the notebook reports `characters / tokens`. A ratio of `3.1`, for example, means each token represents ~3 Tamil characters on average. Higher values indicate better compaction.
 
-Outputs:
+Outputs (stored under `tokenizer/`):
 - `bpe_tokenizer_minbpe.json` – tokenizer model (vocab, merges, id mapping)
 - `bpe_tokenizer_minbpe_token_mapping.txt` – human-readable token ↔ id table
 
-## Gradio Web Demo (`app.py`)
+## Gradio Web Demo (`scripts/app.py`)
 
-`app.py` exposes the trained tokenizer through a simple Gradio interface similar to [tiktokenizer.f2api.com](https://tiktokenizer.f2api.com/):
+`scripts/app.py` exposes the trained tokenizer through a simple Gradio interface similar to [tiktokenizer.f2api.com](https://tiktokenizer.f2api.com/):
 
 - Paste Tamil text → get tokens, token IDs, reconstructed text, and characters-per-token compression.
 - Select an example from the dropdown and click **“🔄 Load Example”** to populate the input box.
@@ -38,14 +39,31 @@ Outputs:
 Launch locally:
 
 ```bash
-python app.py
+python scripts/app.py
 ```
 
-Deploy on Hugging Face Spaces by pushing `app.py` and `bpe_tokenizer_minbpe.json`; the Space automatically serves the Blocks UI.
+Deploy on Hugging Face Spaces by reusing the template under [`huggingface_space/`](#hugging-face-space-template).
+
+## Hugging Face Space Template
+
+The directory `huggingface_space/` contains a ready-to-deploy bundle:
+
+- `app.py` – identical interface, configured to look for tokenizer artefacts locally.
+- `tokenizer/` – packaged tokenizer JSON and token mapping.
+- `requirements.txt` – minimal dependency list (`gradio`).
+
+To publish your own Space:
+
+```bash
+cd huggingface_space
+pip install -r requirements.txt
+python app.py  # optional local smoke test
+# push the contents of this directory to a Hugging Face Space
+```
 
 ## Sample Interface
 
-![Tokenizer Demo](SamplePage.png)
+![Tokenizer Demo](assets/SamplePage.png)
 
 ## Corpus Data Collection
 
@@ -173,40 +191,4 @@ collector = CorpusCollector(
 - Project Madurai PDFs are parsed via pytesseract OCR to ensure consistent Tamil Unicode output; expect longer runtimes per file
 - Ensure you have sufficient disk space for downloaded data
 - Wikipedia dumps are large - ensure adequate disk space (several GB)
-
-## Tokenizer Training Notebook
-
-The notebook `TamilBPETokenizer.ipynb` provides a step-by-step pipeline:
-
-1. Load and normalize the collected corpus (`corpus_data/`).
-2. Inspect character statistics to confirm coverage.
-3. Train a minBPE-style tokenizer (vocab size 5,000) with merges saved to `bpe_tokenizer_minbpe.json`.
-4. Display merge examples, encode/decode round-trips, and compute **compression**.
-5. Reload the saved tokenizer to verify persistence and repeat the tests.
-
-**Compression interpretation:** the notebook reports `characters / tokens`. A ratio of `3.1`, for example, means each token represents ~3 Tamil characters on average. Higher values indicate better compaction.
-
-Outputs:
-- `bpe_tokenizer_minbpe.json` – tokenizer model (vocab, merges, id mapping)
-- `bpe_tokenizer_minbpe_token_mapping.txt` – human-readable token ↔ id table
-
-## Gradio Web Demo (`app.py`)
-
-`app.py` exposes the trained tokenizer through a simple Gradio interface similar to [tiktokenizer.f2api.com](https://tiktokenizer.f2api.com/):
-
-- Paste Tamil text → get tokens, token IDs, reconstructed text, and characters-per-token compression.
-- Select an example from the dropdown and click **“🔄 Load Example”** to populate the input box.
-- Click **“🔍 Tokenize”** (or press Enter) to refresh the outputs.
-
-Launch locally:
-
-```bash
-python app.py
-```
-
-Deploy on Hugging Face Spaces by pushing `app.py` and `bpe_tokenizer_minbpe.json`; the Space automatically serves the Blocks UI.
-
-## Sample Interface
-
-![Tokenizer Demo](SamplePage.png)
 

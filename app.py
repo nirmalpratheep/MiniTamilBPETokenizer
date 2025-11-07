@@ -24,12 +24,15 @@ import gradio as gr
 # ---------------------------------------------------------------------------
 # Load tokenizer artefacts
 # ---------------------------------------------------------------------------
-TOKENIZER_PATH = Path("bpe_tokenizer_minbpe.json")
+ROOT_DIR = Path(__file__).resolve().parent
+TOKENIZER_PATH = ROOT_DIR / "tokenizer" / "bpe_tokenizer_minbpe.json"
+MAPPING_PATH = ROOT_DIR / "tokenizer" / "bpe_tokenizer_minbpe_token_mapping.txt"
+MAPPING_AVAILABLE = MAPPING_PATH.exists()
 
 if not TOKENIZER_PATH.exists():
     raise FileNotFoundError(
-        "Tokenizer file 'bpe_tokenizer_minbpe.json' not found. "
-        "Please run the training notebook to export the tokenizer before launching the app."
+        "Tokenizer file 'tokenizer/bpe_tokenizer_minbpe.json' not found. "
+        "Ensure the tokenizer artifacts are available before launching the app."
     )
 
 with TOKENIZER_PATH.open("r", encoding="utf-8") as f:
@@ -167,6 +170,13 @@ with gr.Blocks(title="Tamil BPE Tokenizer", theme=gr.themes.Soft(), css="""
         )
 
     stats_output = gr.Markdown(elem_classes=["stats-box"])
+    if MAPPING_AVAILABLE:
+        with gr.Row():
+            gr.File(
+                value=str(MAPPING_PATH),
+                label="Token Mapping (.txt)",
+                interactive=False,
+            )
 
     tokenize_btn = gr.Button("🔍 Tokenize", variant="primary")
 
@@ -191,6 +201,7 @@ with gr.Blocks(title="Tamil BPE Tokenizer", theme=gr.themes.Soft(), css="""
 
     fill_btn.click(lambda txt: txt or "", inputs=example_dropdown, outputs=text_input)
 
+# Footer
     gr.Markdown(
         """
         ---
@@ -201,161 +212,6 @@ with gr.Blocks(title="Tamil BPE Tokenizer", theme=gr.themes.Soft(), css="""
 
 if __name__ == "__main__":
     demo.launch()
-"""
-CIFAR-100 Image Classifier - Hugging Face Space
-===============================================
-Advanced ResNet-34 model trained on CIFAR-100.
-
-Architecture: ResNet-34
-- 100 output classes across diverse object categories
-- Deep residual learning for robust feature extraction
-- Trained with Albumentations augmentations
-"""
-
-import torch
-import torch.nn.functional as F
-import gradio as gr
-from PIL import Image
-from pathlib import Path
-import numpy as np
-import cv2
-
-# Import model architecture and preprocessing
-from model_cifar import ResNet34
-from preprocess import CIFAR100_MEAN, CIFAR100_STD
-from torchvision import transforms
-
-# CIFAR-100 class names (official dataset labels)
-CIFAR100_CLASSES = [
-    'apple', 'aquarium_fish', 'baby', 'bear', 'beaver', 'bed', 'bee', 'beetle', 'bicycle', 'bottle',
-    'bowl', 'boy', 'bridge', 'bus', 'butterfly', 'camel', 'can', 'castle', 'caterpillar', 'cattle',
-    'chair', 'chimpanzee', 'clock', 'cloud', 'cockroach', 'couch', 'crab', 'crocodile', 'cup', 'dinosaur',
-    'dolphin', 'elephant', 'flatfish', 'forest', 'fox', 'girl', 'hamster', 'house', 'kangaroo', 'keyboard',
-    'lamp', 'lawn_mower', 'leopard', 'lion', 'lizard', 'lobster', 'man', 'maple_tree', 'motorcycle', 'mountain',
-    'mouse', 'mushroom', 'oak_tree', 'orange', 'orchid', 'otter', 'palm_tree', 'pear', 'pickup_truck', 'pine_tree',
-    'plain', 'plate', 'poppy', 'porcupine', 'possum', 'rabbit', 'raccoon', 'ray', 'road', 'rocket', 'rose',
-    'sea', 'seal', 'shark', 'shrew', 'skunk', 'skyscraper', 'snail', 'snake', 'spider', 'squirrel',
-    'streetcar', 'sunflower', 'sweet_pepper', 'table', 'tank', 'telephone', 'television', 'tiger', 'tractor',
-    'train', 'trout', 'tulip', 'turtle', 'wardrobe', 'whale', 'willow_tree', 'wolf', 'woman', 'worm'
-]
-
-# Device configuration
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# ---------------------------
-# Load Model
-# ---------------------------
-@torch.no_grad()
-def load_model(checkpoint_path: str = None):
-    """Load the trained ResNet-34 model for CIFAR-100. Reaching Accuracy of 76.68%"""
-    model = ResNet34(num_classes=100).to(device)
-    
-    if checkpoint_path and Path(checkpoint_path).exists():
-        try:
-            checkpoint = torch.load(checkpoint_path, map_location=device)
-            if 'model_state_dict' in checkpoint:
-                model.load_state_dict(checkpoint['model_state_dict'])
-                print(f"✅ Loaded checkpoint from epoch {checkpoint.get('epoch', '?')}")
-            else:
-                model.load_state_dict(checkpoint)
-                print(f"✅ Loaded model weights from {checkpoint_path}")
-        except Exception as e:
-            print(f"⚠️ Could not load checkpoint: {e}")
-            print("Using randomly initialized model")
-    else:
-        print("ℹ️ No checkpoint provided, using randomly initialized model")
-    
-    model.eval()
-    return model
-
-
-print(f"Device: {device}")
-# Try to load the best checkpoint, fallback to epoch 99, then random init
-checkpoint_paths = [
-    "./best_model.pth",  # For HF Space deployment
-    "./snapshots_complete/cifar_epoch_99.pth",
-    None  # Fallback to random initialization
-]
-
-model = None
-for checkpoint_path in checkpoint_paths:
-    if checkpoint_path is None or Path(checkpoint_path).exists():
-        model = load_model(checkpoint_path)
-        break
-
-if model is None:
-    model = load_model(None)
-
-# ---------------------------
-# Preprocessing pipeline
-# ---------------------------
-preprocess = transforms.Compose([
-    transforms.Resize((32, 32)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=CIFAR100_MEAN, std=CIFAR100_STD)
-])
-
-preprocess_no_norm = transforms.Compose([
-    transforms.Resize((32, 32)),
-    transforms.ToTensor(),
-])
-
-
-# ---------------------------
-# Grad-CAM Implementation
-# ---------------------------
-class GradCAM:
-    """Grad-CAM: Visual Explanations from Deep Networks"""
-    
-    def __init__(self, model, target_layer):
-        self.model = model
-        self.target_layer = target_layer
-        self.gradients = None
-        self.activations = None
-        
-        # Register hooks
-        target_layer.register_forward_hook(self.save_activation)
-        target_layer.register_full_backward_hook(self.save_gradient)
-    
-    def save_activation(self, module, input, output):
-        self.activations = output.detach()
-    
-    def save_gradient(self, module, grad_input, grad_output):
-        self.gradients = grad_output[0].detach()
-    
-    def generate_cam(self, input_tensor, target_class=None):
-        """Generate Grad-CAM heatmap"""
-        # Forward pass
-        model_output = self.model(input_tensor)
-        
-        if target_class is None:
-            target_class = model_output.argmax(dim=1).item()
-        
-        # Backward pass
-        self.model.zero_grad()
-        one_hot = torch.zeros_like(model_output)
-        one_hot[0, target_class] = 1
-        model_output.backward(gradient=one_hot, retain_graph=True)
-        
-        # Generate CAM
-        gradients = self.gradients[0]
-        activations = self.activations[0]
-        
-        # Global average pooling on gradients
-        weights = gradients.mean(dim=(1, 2), keepdim=True)
-        
-        # Weighted combination of activation maps
-        cam = (weights * activations).sum(dim=0)
-        
-        # Apply ReLU
-        cam = F.relu(cam)
-        
-        # Normalize
-        cam = cam - cam.min()
-        if cam.max() > 0:
-            cam = cam / cam.max()
-        
-        return cam.cpu().numpy(), target_class
 
 
 def apply_gradcam(image_pil, model, gradcam, top_class_idx):
